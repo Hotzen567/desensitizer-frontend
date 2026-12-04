@@ -178,6 +178,24 @@
                   max-height:520px; overflow:auto; }
   #preview-view .ph { background:var(--ph); padding:1px 0; border-radius:2px; }
 
+  /* 还原预览（只读）：回填处高亮、悬停看原占位符；无映射的占位符标红 */
+  #restore-preview-area { margin-top:var(--ds-sp-4); border-top:1px solid var(--ds-bd); padding-top:var(--ds-sp-3); }
+  #restore-preview-area[hidden] { display:none; }
+  #restore-preview-area .rp-head { display:flex; align-items:center; gap:var(--ds-sp-2); flex-wrap:wrap; margin-bottom:var(--ds-sp-2); }
+  #restore-preview-area .rp-head h3 { margin:0; font-size:var(--ds-fs-md); }
+  #restore-preview-area .rp-head .spacer { flex:1; }
+  #restore-preview-area .rp-content { white-space:pre-wrap; word-break:break-word; line-height:1.9;
+      max-height:460px; overflow:auto; padding:var(--ds-sp-3); border:1px solid var(--ds-bd);
+      border-radius:var(--ds-rd-md); background:var(--ds-bg-container); }
+  #restore-preview-area .rp-content .restored { background:var(--ds-mark-bg);
+      border-bottom:1px dashed var(--ds-mark-bd); padding:1px 0; border-radius:2px; cursor:help; }
+  #restore-preview-area .rp-content .unresolved { background:var(--ds-error-light); color:var(--ds-error);
+      padding:1px 0; border-radius:2px; }
+  #restore-preview-area .rp-content table.rp-table { border-collapse:collapse; font-size:var(--ds-fs-sm); }
+  #restore-preview-area .rp-content table.rp-table th,
+  #restore-preview-area .rp-content table.rp-table td { border:1px solid var(--ds-bd); padding:4px 8px; vertical-align:top; }
+  #restore-preview-area .rp-content table.rp-table th { background:var(--ds-bg-secondary); font-weight:600; }
+
   /* 表格视图（xlsx 专用，虚拟滚动） */
   #text-view.sheet, #preview-view.sheet { white-space:normal; padding:0; }
   .sheet-tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
@@ -623,6 +641,7 @@
               <input type="file" id="restore-mapping" accept=".json" class="visually-hidden">
             </label>
             <button id="restore-btn" class="primary">还原并下载</button>
+            <button id="restore-preview-btn">预览</button>
           </div>
           <span class="file-name" id="restore-file-name"></span>
           <span class="file-name" id="restore-mapping-name"></span>
@@ -630,6 +649,15 @@
             <button id="import-mapping-btn" class="import-only">导入映射表</button>
             <input type="file" id="import-mapping" accept=".json" hidden>
           <div id="restore-msg" class="error"></div>
+          <div id="restore-preview-area" hidden>
+            <div class="rp-head">
+              <h3>还原预览</h3>
+              <span id="restore-preview-meta" class="hint"></span>
+              <span class="spacer"></span>
+              <button id="restore-preview-close">关闭预览</button>
+            </div>
+            <div id="restore-preview-content" class="rp-content"></div>
+          </div>
         </div>
       </div>
 
@@ -2883,6 +2911,121 @@ $('restore-btn').onclick = async () => {
     $('restore-msg').textContent='还原失败：'+e.message;
   } finally { $('restore-btn').disabled = false; }
 };
+
+// ---------------------------------------------------------------- 还原预览
+// 与「还原并下载」共用同一份表单；只读渲染，不落盘、不下载。
+// 回填处按后端码点区间高亮，残留占位符用正则找出来标红。
+
+const RP_PLACEHOLDER_RE = /【[0-9A-Za-z]{8,}】/g;
+
+function rpEscape(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// 把「已回填区间」与「残留占位符」合并成统一标记，按起点排序、互不重叠。
+function rpMarks(text, spans) {
+  const marks = (spans || []).map(s => ({
+    start: s.start, end: s.end, kind: 'restored',
+    tip: '原占位符：' + s.placeholder,
+  }));
+  RP_PLACEHOLDER_RE.lastIndex = 0;
+  let m;
+  while ((m = RP_PLACEHOLDER_RE.exec(text)) !== null) {
+    // 正则给的是 UTF-16 下标，换算成码点下标才能与后端 spans 对齐
+    const start = Array.from(text.slice(0, m.index)).length;
+    const end = start + Array.from(m[0]).length;
+    if (!marks.some(x => x.start < end && start < x.end)) {
+      marks.push({ start, end, kind: 'unresolved', tip: '未能还原：' + m[0] });
+    }
+  }
+  marks.sort((a, b) => a.start - b.start);
+  return marks;
+}
+
+function rpRenderText(text, spans) {
+  const chars = Array.from(text);
+  const marks = rpMarks(text, spans);
+  const cover = new Array(chars.length).fill(-1);
+  marks.forEach((m, i) => { for (let k = m.start; k < m.end && k < chars.length; k++) cover[k] = i; });
+  let html = '', buf = '', cur = -1;
+  const flush = () => { if (buf) { html += rpEscape(buf); buf = ''; } };
+  for (let i = 0; i < chars.length; i++) {
+    const cv = cover[i];
+    if (cv !== cur) {
+      flush();
+      if (cur >= 0) html += '</span>';
+      if (cv >= 0) html += `<span class="${marks[cv].kind}" title="${rpEscape(marks[cv].tip)}">`;
+      cur = cv;
+    }
+    buf += chars[i];
+  }
+  flush();
+  if (cur >= 0) html += '</span>';
+  return html || '<span class="hint">（空文档）</span>';
+}
+
+function rpRenderTable(cells) {
+  const bySheet = new Map();
+  cells.forEach(c => {
+    if (!bySheet.has(c.sheet)) bySheet.set(c.sheet, []);
+    bySheet.get(c.sheet).push(c);
+  });
+  let html = '';
+  bySheet.forEach((cs, sheetIdx) => {
+    const rows = new Map();
+    cs.forEach(c => {
+      if (!rows.has(c.row)) rows.set(c.row, new Map());
+      rows.get(c.row).set(c.col, c.value || '');
+    });
+    html += `<div class="hint" style="margin:6px 0">工作表 ${sheetIdx + 1}</div>`;
+    html += '<table class="rp-table"><tbody>';
+    Array.from(rows.keys()).sort((a,b) => a-b).forEach(r => {
+      html += '<tr>';
+      Array.from(rows.get(r).keys()).sort((a,b) => a-b).forEach(col => {
+        const v = rows.get(r).get(col) || '';
+        html += `<td>${v ? rpRenderText(v, []) : ''}</td>`;
+      });
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+  });
+  return html;
+}
+
+function rpShowMeta(data) {
+  const tips = [];
+  if (data.spans && data.spans.length) tips.push(`已回填 ${data.spans.length} 处`);
+  if (data.unresolved && data.unresolved.length) tips.push(`${data.unresolved.length} 处占位符无映射（红底）`);
+  if (data.embedded_count > 0) tips.push(`${data.embedded_count} 个内嵌附件需执行完整还原才能查看`);
+  $('restore-preview-meta').textContent = tips.join('；') || '文档中没有占位符';
+}
+
+$('restore-preview-btn').onclick = async () => {
+  const file = $('restore-file').files[0];
+  if (!file) { showCenterToast('请选择脱敏文件'); return; }
+  const mappingFile = $('restore-mapping').files[0];
+  const mappingTaskId = $('restore-mapping-select').value;
+  const form = new FormData();
+  form.append('file', file);
+  if (mappingTaskId) form.append('mapping_task_id', mappingTaskId);
+  else if (mappingFile) form.append('mapping', mappingFile);
+  $('restore-preview-btn').disabled = true;
+  $('restore-msg').textContent = '';
+  try {
+    const res = await fetch('/api/restore-preview', { method:'POST', body:form });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    rpShowMeta(data);
+    $('restore-preview-content').innerHTML =
+      (data.cells && data.cells.length) ? rpRenderTable(data.cells) : rpRenderText(data.text, data.spans);
+    $('restore-preview-area').hidden = false;
+  } catch(e) {
+    $('restore-msg').className = 'error';
+    $('restore-msg').textContent = '预览失败：' + e.message;
+  } finally { $('restore-preview-btn').disabled = false; }
+};
+
+$('restore-preview-close').onclick = () => { $('restore-preview-area').hidden = true; };
 
 // 导入外部映射表：存为本机任务，进入下拉框可反复还原（详见后端 /api/import-mapping）。
 $('import-mapping-btn').onclick = () => $('import-mapping').click();
