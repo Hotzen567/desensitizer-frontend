@@ -2975,15 +2975,15 @@ function rpRenderTable(cells) {
     const rows = new Map();
     cs.forEach(c => {
       if (!rows.has(c.row)) rows.set(c.row, new Map());
-      rows.get(c.row).set(c.col, c.value || '');
+      rows.get(c.row).set(c.col, c);
     });
     html += `<div class="hint" style="margin:6px 0">工作表 ${sheetIdx + 1}</div>`;
     html += '<table class="rp-table"><tbody>';
     Array.from(rows.keys()).sort((a,b) => a-b).forEach(r => {
       html += '<tr>';
       Array.from(rows.get(r).keys()).sort((a,b) => a-b).forEach(col => {
-        const v = rows.get(r).get(col) || '';
-        html += `<td>${v ? rpRenderText(v, []) : ''}</td>`;
+        const cell = rows.get(r).get(col);
+        html += `<td>${cell ? rpRenderText(cell.value || '', cell.spans) : ''}</td>`;
       });
       html += '</tr>';
     });
