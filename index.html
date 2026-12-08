@@ -215,6 +215,9 @@
   table.sheet-table tbody th.rownum { background:#f7f9fb; color:var(--muted); text-align:center; width:42px; }
   table.sheet-table td.cell { cursor:text; }
   table.sheet-table td.cell:hover { background:#f3f7ff; }
+  /* 列头 / 行号：点击整列 / 整行脱敏（仅表格视图） */
+  table.sheet-table thead th[data-col-header], table.sheet-table tbody th.rownum[data-row-header] { cursor:pointer; }
+  table.sheet-table thead th[data-col-header]:hover, table.sheet-table tbody th.rownum[data-row-header]:hover { background:#e8f0fe; color:#1a5fb4; }
   table.sheet-table td.cell .ph { background:var(--ph); padding:0 2px; border-radius:2px; }
   table.sheet-table td.cell.flash, table.sheet-table td.cell.focused-cell { outline:2px solid #c0392b; }
   table.sheet-table tr.spacer td { padding:0; border:none; }
@@ -567,6 +570,16 @@
           <!-- 灵敏度滑块已移除：阈值固定（准确性优先），各规则置信度已按社区通行值校准。 -->
           <button id="detect-btn" class="auto-only">自动识别</button>
           <span class="hint auto-only">固定阈值 0.8</span>
+          <!-- 表格视图专用：按整列 / 整行 / Excel 风格范围直接标记整格脱敏。
+               语义是「范围内所有非空单元格整格替换」（含表头与非敏感内容），
+               可通过中栏取消勾选撤销——与手动划选共用同一条 manual group 链路。 -->
+          <span class="hint sheet-only" id="range-mask-tool" hidden
+                title="点击列头 / 行号可整列 / 整行脱敏；也可输入 Excel 风格范围。范围内所有非空单元格整格替换，含表头与非敏感内容，可通过取消勾选撤销。">
+            按行列脱敏
+            <input type="text" id="range-mask-input" placeholder="B:B / 2:2 / B2:B10 / B2" style="width:150px">
+            <button id="range-mask-btn">标记</button>
+          </span>
+          <span class="hint sheet-only" id="range-mask-hint" hidden></span>
           <span style="flex:1"></span>
           <button id="mask-btn" class="primary">执行脱敏</button>
           <button id="clear-btn">清空全部</button>
@@ -1126,6 +1139,9 @@ function renderEmbedded() {
 }
 
 function renderAll() {
+  // 表格视图专用工具栏（列头/行头标记 + 范围输入框）随 sheetMode 显隐。
+  document.querySelectorAll('#range-mask-tool, #range-mask-hint').forEach(
+    el => { el.hidden = !state.sheetMode; });
   if (state.sheetMode) {
     state.renderGen++;        // 新代次：换表/换文件/容器宽度变化都走这里
     renderSheetTabs();
@@ -1402,14 +1418,14 @@ function renderSheet(containerId, masked) {
   const nums = null; // renderCellContent 现按值查 content-addressed 占位符，不再需要编号表
   const cols = state.colWidths;
   const tableW = SHEET_ROWNUM_W + cols.reduce((a, b) => a + b, 0);
-  const head = `<thead><tr><th style="width:${SHEET_ROWNUM_W}px"></th>${cols.map((w, i) => `<th style="width:${w}px">${colLetter(i + 1)}</th>`).join('')}</tr></thead>`;
+  const head = `<thead><tr><th style="width:${SHEET_ROWNUM_W}px"></th>${cols.map((w, i) => `<th data-col-header="${i + 1}" style="width:${w}px" title="点击整列脱敏">${colLetter(i + 1)}</th>`).join('')}</tr></thead>`;
   let body = `<tr class="spacer"><td colspan="${maxCol + 1}" style="height:${state.rowOffsets[first]}px"></td></tr>`;
   for (let idx = first; idx <= last; idx++) {
     const rr = g.rowMin + idx;
     const rowCells = g.rows.get(rr) || [];
     const byCol = {};
     for (const c of rowCells) byCol[c.col] = c;
-    let tds = `<th class="rownum">${rr}</th>`;
+    let tds = `<th class="rownum" data-row-header="${rr}" title="点击整行脱敏">${rr}</th>`;
     for (let col = 1; col <= maxCol; col++) {
       const c = byCol[col];
       if (!c) { tds += '<td class="cell empty"></td>'; continue; }
@@ -1496,6 +1512,76 @@ function applySuggestionsSheet(suggestions) {
   }
 }
 
+// ---- 表格：按整列 / 整行 / Excel 风格范围标记整格脱敏 ----
+// 仅当前工作表；范围内所有非空单元格整格替换（含表头与非敏感内容）。
+// 与手动划选共用 manual group 链路：可取消勾选撤销，无需新撤销机制。
+function colToNum(s) {
+  let n = 0;
+  for (const ch of s.toUpperCase()) {
+    if (ch < 'A' || ch > 'Z') return null;
+    n = n * 26 + (ch.charCodeAt(0) - 64);
+  }
+  return n || null;
+}
+
+// 解析 A1 风格范围：B:B / 2:2 / B2:B10 / B2（大小写不敏感、方向不敏感）。
+// 刻意拒绝单个字母（如 `B`）——Excel 中它与 R1C1 的 `B` 歧义，要求写 B:B。
+function parseCellRange(text) {
+  const s = (text || '').trim().replace(/\$/g, '').toUpperCase();
+  if (!s) return { err: '请输入范围' };
+  const sh = state.activeSheet;
+  let m = s.match(/^([A-Z]+):([A-Z]+)$/);            // B:B / B:D
+  if (m) {
+    const a = colToNum(m[1]), b = colToNum(m[2]);
+    if (!a || !b) return { err: '列号无效' };
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    return { cells: state.cells.filter(c => c.sheet === sh && c.col >= lo && c.col <= hi),
+             label: `${colLetter(lo)}:${colLetter(hi)}` };
+  }
+  m = s.match(/^(\d+):(\d+)$/);                       // 2:2 / 2:5
+  if (m) {
+    const lo = Math.min(+m[1], +m[2]), hi = Math.max(+m[1], +m[2]);
+    return { cells: state.cells.filter(c => c.sheet === sh && c.row >= lo && c.row <= hi),
+             label: `${lo}:${hi}` };
+  }
+  m = s.match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/);       // B2:B10（方向不敏感）
+  if (m) {
+    const c1 = colToNum(m[1]), c2 = colToNum(m[3]);
+    if (!c1 || !c2) return { err: '列号无效' };
+    const clo = Math.min(c1, c2), chi = Math.max(c1, c2);
+    const rlo = Math.min(+m[2], +m[4]), rhi = Math.max(+m[2], +m[4]);
+    return { cells: state.cells.filter(c => c.sheet === sh && c.col >= clo && c.col <= chi
+                                          && c.row >= rlo && c.row <= rhi),
+             label: `${colLetter(clo)}${rlo}:${colLetter(chi)}${rhi}` };
+  }
+  m = s.match(/^([A-Z]+)(\d+)$/);                     // B2
+  if (m) {
+    const col = colToNum(m[1]);
+    if (!col) return { err: '列号无效' };
+    return { cells: state.cells.filter(c => c.sheet === sh && c.col === col && c.row === +m[2]),
+             label: `${colLetter(col)}${m[2]}` };
+  }
+  return { err: '格式不支持：请用 B:B / 2:2 / B2:B10 / B2' };
+}
+
+// 把给定 cell 集合标记为一整组 manual 脱敏项（整格 occurrence）。
+function maskCellRegion(cells, label) {
+  const occs = cells.map(c => ({
+    start: c.start, end: c.end, excluded: false,
+    text: c.value, sheet: c.sheet, row: c.row, col: c.col,
+  })).filter(o => o.end > o.start);
+  const hint = $('range-mask-hint');
+  if (!occs.length) {
+    if (hint) hint.textContent = `${label}：范围内没有非空单元格`;
+    return;
+  }
+  logOverriddenAutos(occs, label);       // 须在顶掉之前记录
+  dropOverlappingOccurrences(occs);
+  addCellGroup(occs, 'manual', label, false);
+  if (hint) hint.textContent = `已标记 ${label}：${occs.length} 个单元格（取消勾选可撤销）`;
+  renderAll();
+}
+
 // 仅在表格视图下绑定一次：选区 / 工作表切换 / 双栏滚动同步。
 function bindSheetSelection() {
   if (state.sheetHandlersBound) return;
@@ -1507,6 +1593,18 @@ function bindSheetSelection() {
     state.activeSheet = Number(b.dataset.sheet);
     renderAll();
   });
+
+  // 「按行列脱敏」输入框：Excel 风格范围 → 整格标记。
+  const rangeBtn = $('range-mask-btn');
+  if (rangeBtn) rangeBtn.onclick = () => {
+    const r = parseCellRange($('range-mask-input').value);
+    if (r.err) {
+      const h = $('range-mask-hint');
+      if (h) h.textContent = r.err;
+      return;
+    }
+    maskCellRegion(r.cells, r.label);
+  };
 
   // 容器宽度变化会改变列宽分配（列宽受可用宽度约束，超出要压缩换行），需重算布局
   window.addEventListener('resize', () => {
@@ -2638,8 +2736,25 @@ $('text-view').addEventListener('mouseup', (ev)=>{
   }
 });
 $('text-view').addEventListener('click', (ev)=>{
-  if (state.sheetMode) {                    // 表格视图：点单元格 → 中栏跳对应脱敏组
-    const td = ev.target.closest('td.cell[data-col]');
+  if (state.sheetMode) {
+    // 点列头 / 行号 → 整列 / 整行整格脱敏（当前工作表）
+    const th = ev.target.closest('th[data-col-header], th[data-row-header]');
+    if (th) {
+      const sh = state.activeSheet;
+      let cells, label;
+      if (th.dataset.colHeader !== undefined) {
+        const col = +th.dataset.colHeader;
+        cells = state.cells.filter(c => c.sheet === sh && c.col === col);
+        label = `列${colLetter(col)}`;
+      } else {
+        const row = +th.dataset.rowHeader;
+        cells = state.cells.filter(c => c.sheet === sh && c.row === row);
+        label = `行${row}`;
+      }
+      maskCellRegion(cells, label);
+      return;
+    }
+    const td = ev.target.closest('td.cell[data-col]');  // 点单元格 → 中栏跳对应脱敏组
     if (td) handleSheetCellClick(td);
     return;
   }
