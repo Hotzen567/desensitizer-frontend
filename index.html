@@ -799,6 +799,7 @@ const state = {
   focusedGid: null, // 中栏当前高亮项（聚焦时自动展开其「出现位置」）
   inLibrary: new Set(), // 已知在脱敏库中的值（建议项 + 手动加入）
   placeholders: {},     // 值→内容寻址占位符（来自 /api/analyze，预览与实际落盘一致）
+  maskEntries: null,    // /api/mask 返回的权威映射 entries（脱敏后按真实 occurrence 派生，优先于从组标签重建）
   // 内嵌 OOXML 部件的人工复核视图（来自 /api/analyze 的 embedded 字段）：
   // 这些 PII 由 /api/mask **自动全量脱敏**，前端只负责「看得见」，不可单独取消。
   embedded: [],        // EmbeddedPartView[]：每个内嵌部件的自包含小分析（text/entities/suggestions）
@@ -1767,6 +1768,11 @@ function applyDetectSheet(entities) {
                              text: linearSlice(c.start, c.end, s, t) });
     }
     if (segs.length === 0) continue;
+    // Kimi 审查 #13：跨格实体的 segs 只用于渲染高亮；提交给 /api/mask 时必须用
+    // 原始整段 [e.start,e.end)，否则后端按每格分别派生占位符，丢掉「首格整段整段、
+    // 其余清空」的语义。给每段挂上 submit 区间（整段），maskSpans 据此去重提交。
+    const submitSpan = segs.length > 1 ? { start:e.start, end:e.end } : null;
+    if (submitSpan) for (const s of segs) s.submit = submitSpan;
     const value = segs.map(s=>s.text).join('');
     let g = findGroup(value);
     if (g) {
@@ -1796,10 +1802,22 @@ function maskSpans() {
   // 同时带上来源：脱敏库建议（user/division）标 'library'，其余（manual/auto/ner）标 'other'；
   // 后端据此把库命中裁掉与「用户保留的非库区间」重叠的部分（库只在空隙兜底）。
   const raw = [];
+  const seenSubmit = new Set();
   for (const g of state.groups) {
     const lib = (g.source === 'user' || g.source === 'division') ? 'library' : 'other';
-    for (const o of g.occurrences)
-      if (!o.excluded) raw.push({ start:o.start, end:o.end, source:lib });
+    for (const o of g.occurrences) {
+      if (o.excluded) continue;
+      // 跨格实体：渲染拆成多段，但提交必须用原始整段（见 applyDetectSheet 注释）。
+      // 同一实体的多段挂同一个 submit 区间，用 Set 去重，只提交一次。
+      if (o.submit) {
+        const key = `${o.submit.start}_${o.submit.end}`;
+        if (seenSubmit.has(key)) continue;
+        seenSubmit.add(key);
+        raw.push({ start:o.submit.start, end:o.submit.end, source:lib });
+      } else {
+        raw.push({ start:o.start, end:o.end, source:lib });
+      }
+    }
   }
   raw.sort((a,b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
   const out = [];
@@ -2003,6 +2021,7 @@ $('upload-btn').onclick = async () => {
     state.taskId = info.task_id;
     state.filename = info.filename;
     state.groups = [];
+    state.maskEntries = null;
     state.nextGid = 1;
     state.inLibrary = new Set((data.suggestions||[]).map(s=>s.value));
     if (data.cells && data.cells.length) {
@@ -2155,7 +2174,7 @@ async function previewBatchFile(i) {
 
     state.taskId = f.task_id;
     state.filename = f.filename;
-    state.groups = []; state.nextGid = 1;
+    state.groups = []; state.maskEntries = null; state.nextGid = 1;
     state.focusedGid = null; state.pendingGid = null;
     state.focusCell = null; state.focusedOcc = null;
     closePanel();
@@ -2519,6 +2538,8 @@ $('detect-btn').onclick = runDetect;
 // 把 /api/analyze 的响应灌进 state 并重建分组（不含请求本身，供「自动识别」与
 // 「批量预览」两条入口共用，避免两处各自维护一套、悄悄走偏）。
 function applyAnalyzeData(data) {
+  // 重新分析后旧的 mask 权威映射已失效，清掉，避免展示过期映射。
+  state.maskEntries = null;
   // 值→内容寻址占位符映射（预览用，与 /api/mask 落地的占位符一致）。
   state.placeholders = data.placeholders || {};
   // 内嵌 OOXML 部件视图（仅可见性，mask 阶段全量自动脱敏，不可单独取消）。
@@ -2976,6 +2997,9 @@ $('mask-btn').onclick = async () => {
       body: JSON.stringify({ task_id:state.taskId, spans }) });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
+    // Kimi 审查 #17：保存后端返回的权威映射（按每个 occurrence 真实值派生），
+    // 当前映射面板优先用它，避免整列组的 label 值冒充原值导致预览/映射分叉。
+    state.maskEntries = data.entries || null;
     // 三种下载均绑定为可点击的按钮（原格式蓝色高亮，md/txt 普通按钮）。
     const stem = state.filename.replace(/\.[^.]+$/, '');
     bindDownload($('dl-masked'), `/api/download/${state.taskId}/masked`, data.masked_filename);
@@ -3373,8 +3397,10 @@ $('mv-copy').onclick = async () => {
   try { await navigator.clipboard.writeText(rows); $('mv-copy').textContent = '已复制'; setTimeout(() => $('mv-copy').textContent = '复制', 1200); }
   catch (_) { /* 剪贴板不可用时忽略 */ }
 };
-// 当前文档的映射：直接读内存，占位符与 /api/mask 落盘一致（内容寻址，按值查预览表）。
+// 当前文档的映射：优先用 /api/mask 返回的权威 entries（按真实 occurrence 派生）；
+// 尚未脱敏时才从 group 标签重建（仅为预览，可能与实际落盘不同——Kimi 审查 #17）。
 function currentMappingEntries() {
+  if (state.maskEntries && state.maskEntries.length) return state.maskEntries;
   return state.groups
     .filter(g => g.occurrences.some(o => !o.excluded))
     .map(g => ({
