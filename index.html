@@ -3426,7 +3426,7 @@ $('mapping-panel').addEventListener('click', async (ev) => {
     ev.stopPropagation();
     const item = del.closest('.dd-item');
     const tid = del.dataset.val;
-    const msg = `确定删除该映射表？仅移除记录，源文件与脱敏产物保留。\n\n`
+    const msg = `确定删除该任务？将同时删除：原文副本、脱敏产物、映射表与脱敏调整工作日志，删除后无法在本机还原。\n\n`
       + `文件：${item.dataset.file}\n状态：${item.dataset.status}\n`
       + `创建：${item.dataset.created}\n映射条目：${item.dataset.count} 条`;
     if (!confirm(msg)) return;
@@ -3440,7 +3440,7 @@ $('mapping-panel').addEventListener('click', async (ev) => {
     if (ids.length === 0) return;
     const fmap = new Map(lastTasks.map(t => [t.task_id, t.source_file]));
     const names = ids.map(id => '· 映射表_' + (fmap.get(id) || id)).join('\n');
-    if (!confirm(`确定删除选中的 ${ids.length} 个映射表？仅移除记录，源文件与脱敏产物保留。\n\n${names}`)) return;
+    if (!confirm(`确定删除选中的 ${ids.length} 个任务？将同时删除各自的原文副本、脱敏产物、映射表与工作日志，删除后无法在本机还原。\n\n${names}`)) return;
     await deleteTasks(ids);
     return;
   }
@@ -3449,7 +3449,7 @@ $('mapping-panel').addEventListener('click', async (ev) => {
     ev.stopPropagation();
     if (lastTasks.length === 0) return;
     const names = lastTasks.filter(t=>t.status==='masked').map(t => '· 映射表_' + t.source_file).join('\n');
-    if (!confirm(`确定清空全部（共 ${lastTasks.length} 个）映射表？仅移除记录，源文件与脱敏产物保留。\n\n${names}`)) return;
+    if (!confirm(`确定清空全部（共 ${lastTasks.length} 个）任务？将同时删除各自的原文副本、脱敏产物、映射表与工作日志，删除后无法在本机还原。\n\n${names}`)) return;
     await deleteTasks(lastTasks.map(t => t.task_id));
     return;
   }
