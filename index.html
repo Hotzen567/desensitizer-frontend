@@ -902,6 +902,13 @@ function allOccurrences(value) {
 function placeholderFor(value) {
   return (state.placeholders && state.placeholders[value]) || ('【' + value + '】');
 }
+// 按 occurrence 的真实值查占位符：整列/整行手动组共用一个范围标签作 g.value，
+// 组内每格的真实值不同；自动跨格组则用 g.value（后端 EntityView.value 含换行，与占位符键一致）。
+function placeholderForOcc(g, o) {
+  if (g.placeholder) return g.placeholder;
+  const key = (g.source === 'manual' && o.text !== undefined) ? o.text : g.value;
+  return placeholderFor(key);
+}
 
 // 计算鼠标选区在整篇文本中的码点偏移。
 function codePointOffsetOf(container, node, offset) {
@@ -1029,10 +1036,9 @@ function renderGroups() {
 function renderPreview() {
   const occs = [];
   for (const g of state.groups) {
-    const ph = g.placeholder || placeholderFor(g.value);
     g.occurrences.forEach((o, idx) => {
       if (!o.excluded)
-        occs.push({ start:o.start, end:o.end, gid:g.gid, occ:idx, ph });
+        occs.push({ start:o.start, end:o.end, gid:g.gid, occ:idx, ph: placeholderForOcc(g, o) });
     });
   }
   occs.sort((a,b)=>a.start-b.start);
@@ -1161,6 +1167,8 @@ function renderAll() {
 // ---------------------------------------------------------------- 表格视图（xlsx）
 
 function colLetter(n) {
+  // 超长列名会让 colToNum 溢出成 Infinity，导致下方循环永不结束（Kimi 二轮 #11）。
+  if (!Number.isSafeInteger(n) || n <= 0 || n > 16384) return '';
   let s = '';
   while (n > 0) { n--; s = String.fromCharCode(65 + (n % 26)) + s; n = Math.floor(n / 26); }
   return s;
@@ -1206,9 +1214,9 @@ function renderSheetTabs() {
 function renderCellContent(cell, masked, _nums) {
   const segs = []; // {s, e, gid, occ, excluded, ph}
   for (const g of state.groups) {
-    const ph = g.placeholder || placeholderFor(g.value);
     for (let i = 0; i < g.occurrences.length; i++) {
       const o = g.occurrences[i];
+      const ph = placeholderForOcc(g, o);
       if (o.end <= cell.start || o.start >= cell.end) continue;
       const s = Math.max(0, o.start - cell.start);
       const e = Math.min(Array.from(cell.value).length, o.end - cell.start);
@@ -1521,9 +1529,11 @@ function colToNum(s) {
   for (const ch of s.toUpperCase()) {
     if (ch < 'A' || ch > 'Z') return null;
     n = n * 26 + (ch.charCodeAt(0) - 64);
+    if (n > 16384) return null; // Excel 列上限 XFD = 16384
   }
   return n || null;
 }
+function rowInRange(n) { return Number.isSafeInteger(n) && n >= 1 && n <= 1048576; }
 
 // 解析 A1 风格范围：B:B / 2:2 / B2:B10 / B2（大小写不敏感、方向不敏感）。
 // 刻意拒绝单个字母（如 `B`）——Excel 中它与 R1C1 的 `B` 歧义，要求写 B:B。
@@ -1542,6 +1552,7 @@ function parseCellRange(text) {
   m = s.match(/^(\d+):(\d+)$/);                       // 2:2 / 2:5
   if (m) {
     const lo = Math.min(+m[1], +m[2]), hi = Math.max(+m[1], +m[2]);
+    if (!rowInRange(lo) || !rowInRange(hi)) return { err: '行号超出 Excel 上限' };
     return { cells: state.cells.filter(c => c.sheet === sh && c.row >= lo && c.row <= hi),
              label: `${lo}:${hi}` };
   }
@@ -1551,6 +1562,7 @@ function parseCellRange(text) {
     if (!c1 || !c2) return { err: '列号无效' };
     const clo = Math.min(c1, c2), chi = Math.max(c1, c2);
     const rlo = Math.min(+m[2], +m[4]), rhi = Math.max(+m[2], +m[4]);
+    if (!rowInRange(rlo) || !rowInRange(rhi)) return { err: '行号超出 Excel 上限' };
     return { cells: state.cells.filter(c => c.sheet === sh && c.col >= clo && c.col <= chi
                                           && c.row >= rlo && c.row <= rhi),
              label: `${colLetter(clo)}${rlo}:${colLetter(chi)}${rhi}` };
@@ -1558,7 +1570,7 @@ function parseCellRange(text) {
   m = s.match(/^([A-Z]+)(\d+)$/);                     // B2
   if (m) {
     const col = colToNum(m[1]);
-    if (!col) return { err: '列号无效' };
+    if (!col || !rowInRange(+m[2])) return { err: '列号或行号无效' };
     return { cells: state.cells.filter(c => c.sheet === sh && c.col === col && c.row === +m[2]),
              label: `${colLetter(col)}${m[2]}` };
   }
@@ -1692,11 +1704,21 @@ function addGroupCore(value, source, occs, rect, openPanelAfter) {
 // 「相交」含两种情形：把旧项整段包住（包含），或只压住旧项的一段（部分重叠）；
 // 判定用半开区间相交 o.start < n.end && n.start < o.end。被顶掉的出现位置从原组移除，
 // 原组因此空掉即整组删除——随后由本次划选形成新的脱敏。
+// 有序区间集合里是否存在与 [s,e) 相交的区间（二分定位，避免大表整列操作时 O(N*M)）。
+function intersectsSorted(sorted, s, e) {
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid].end <= s) lo = mid + 1; else hi = mid;
+  }
+  return lo < sorted.length && sorted[lo].start < e;
+}
+
 function dropOverlappingOccurrences(newOccs) {
   if (!newOccs.length) return;
-  const hit = (o, n) => o.start < n.end && n.start < o.end;
+  const sorted = [...newOccs].sort((a,b) => a.start - b.start);
   for (const g of state.groups)
-    g.occurrences = g.occurrences.filter(o => !newOccs.some(n => hit(o, n)));
+    g.occurrences = g.occurrences.filter(o => !intersectsSorted(sorted, o.start, o.end));
   state.groups = state.groups.filter(g => g.occurrences.length > 0);
   if (!state.groups.some(g => g.gid === state.focusedGid)) state.focusedGid = null;
 }
@@ -1773,7 +1795,10 @@ function applyDetectSheet(entities) {
     // 其余清空」的语义。给每段挂上 submit 区间（整段），maskSpans 据此去重提交。
     const submitSpan = segs.length > 1 ? { start:e.start, end:e.end } : null;
     if (submitSpan) for (const s of segs) s.submit = submitSpan;
-    const value = segs.map(s=>s.text).join('');
+    // 组值必须与后端 EntityView.value / placeholders 的 key 完全一致（含单元格间的换行）。
+    // 先前用 segs.map(s=>s.text).join('') 去掉了换行，导致批量 ignore_values 匹配不上、
+    // 预览按组值查占位符也查不到（Kimi 二轮 #6/#9）。
+    const value = e.value !== undefined ? e.value : segs.map(s=>s.text).join('');
     let g = findGroup(value);
     if (g) {
       for (const s of segs)
@@ -1803,6 +1828,18 @@ function maskSpans() {
   // 后端据此把库命中裁掉与「用户保留的非库区间」重叠的部分（库只在空隙兜底）。
   const raw = [];
   const seenSubmit = new Set();
+  // 跨格实体按「整组全选或整组排除」处理：任一段被用户排除，就不得提交原始整段
+  // （否则整段会连被排除的那一格一起脱敏，Kimi 二轮 #6）。
+  const submitStats = new Map();
+  for (const g of state.groups)
+    for (const o of g.occurrences) {
+      if (!o.submit) continue;
+      const key = `${o.submit.start}_${o.submit.end}`;
+      const st = submitStats.get(key) || { total:0, active:0 };
+      st.total++;
+      if (!o.excluded) st.active++;
+      submitStats.set(key, st);
+    }
   for (const g of state.groups) {
     const lib = (g.source === 'user' || g.source === 'division') ? 'library' : 'other';
     for (const o of g.occurrences) {
@@ -1811,6 +1848,8 @@ function maskSpans() {
       // 同一实体的多段挂同一个 submit 区间，用 Set 去重，只提交一次。
       if (o.submit) {
         const key = `${o.submit.start}_${o.submit.end}`;
+        const st = submitStats.get(key);
+        if (!st || st.active !== st.total) continue;
         if (seenSubmit.has(key)) continue;
         seenSubmit.add(key);
         raw.push({ start:o.submit.start, end:o.submit.end, source:lib });
@@ -1874,11 +1913,11 @@ function logAdjust(action, autoValue, start, end, newValue) {
 // 手动选区即将顶掉自动项时，为每个被顶掉的 auto/ner 出现处记一条 override。
 // 必须在 `dropOverlappingOccurrences` **之前**调用（那时旧组还在 state.groups 里）。
 function logOverriddenAutos(newOccs, newValue) {
-  const hit = (o, n) => o.start < n.end && n.start < o.end;
+  const sorted = [...newOccs].sort((a,b) => a.start - b.start);
   for (const g of state.groups) {
     if (g.source !== 'auto' && g.source !== 'ner') continue;
     for (const o of g.occurrences)
-      if (!o.excluded && newOccs.some(n => hit(o, n)))
+      if (!o.excluded && intersectsSorted(sorted, o.start, o.end))
         logAdjust('override', g.value, o.start, o.end, newValue);
   }
 }
@@ -3398,15 +3437,19 @@ $('mv-copy').onclick = async () => {
   catch (_) { /* 剪贴板不可用时忽略 */ }
 };
 // 当前文档的映射：优先用 /api/mask 返回的权威 entries（按真实 occurrence 派生）；
-// 尚未脱敏时才从 group 标签重建（仅为预览，可能与实际落盘不同——Kimi 审查 #17）。
+// 尚未脱敏时按每个未排除 occurrence 的真实值去重派生（而非整列组标签，Kimi 二轮 #9）。
 function currentMappingEntries() {
   if (state.maskEntries && state.maskEntries.length) return state.maskEntries;
-  return state.groups
-    .filter(g => g.occurrences.some(o => !o.excluded))
-    .map(g => ({
-      placeholder: g.placeholder || placeholderFor(g.value),
-      original_value: g.value,
-    }));
+  const seen = new Set(), out = [];
+  for (const g of state.groups)
+    for (const o of g.occurrences) {
+      if (o.excluded) continue;
+      const val = (g.source === 'manual' && o.text !== undefined) ? o.text : g.value;
+      if (seen.has(val)) continue;
+      seen.add(val);
+      out.push({ placeholder: placeholderForOcc(g, o), original_value: val });
+    }
+  return out;
 }
 $('view-mapping-btn').onclick = () => openMappingView(currentMappingEntries(), `映射表_${state.filename || ''}`);
 // 历史映射：复用 /api/download/{tid}/mapping（返回 {entries:[...]} 或裸数组）。
